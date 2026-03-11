@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence } from 'framer-motion';
 import { 
   Trophy, 
   HelpCircle, 
@@ -17,7 +17,15 @@ import {
 } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import confetti from 'canvas-confetti';
+import { createClient } from '@supabase/supabase-js';
+
+// استيراد بيانات الأسئلة من ملف البيانات المحلي
 import { QUESTIONS, BACKUP_QUESTIONS, PRIZE_LEVELS_AR, POINTS_LEVELS, Question } from './data/questions';
+
+// --- إعداد اتصال Supabase ---
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://hbdybpnzgpttbhvygvbg.supabase.co';
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhiZHlicG56Z3B0dGJodnlndmJnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzMyMzUyMjQsImV4cCI6MjA4ODgxMTIyNH0.F90XOJr9Wz0Uay76Igj-HcaWerRd13H3jhiPNqicWeU';
+const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 // --- Types ---
 type GameState = 'START' | 'PLAYING' | 'WAITING' | 'RESULT' | 'WIN' | 'LOSE';
@@ -77,10 +85,13 @@ export default function App() {
   const [leaderboardType, setLeaderboardType] = useState<'all' | 'week' | 'month'>('all');
   const [leaderboardData, setLeaderboardData] = useState<any[]>([]);
   const [isLeaderboardLoading, setIsLeaderboardLoading] = useState(false);
-  const [clickTracker, setClickTracker] = useState<{ [name: string]: number }>({});
+  const [clickTracker, setClickTracker] = useState<{ [id: number]: number }>({});
   const [currentQuestions, setCurrentQuestions] = useState<Question[]>([]);
   const [isLoadingQuestions, setIsLoadingQuestions] = useState(true);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+
+  const gameRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // --- Toast Helper ---
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
@@ -88,9 +99,8 @@ export default function App() {
     setTimeout(() => setToast(null), 3000);
   };
 
-  // --- Randomize Questions (Instant Local Randomization) ---
+  // --- Randomize Questions ---
   const fetchQuestions = () => {
-    // We already have QUESTIONS imported, so we can randomize locally for instant start
     const randomized: Question[] = [];
     for (let i = 1; i <= 16; i++) {
       const pool = QUESTIONS.filter(q => q.difficulty === i);
@@ -99,24 +109,10 @@ export default function App() {
         randomized.push(randomQ);
       }
     }
-    
     if (randomized.length > 0) {
       setCurrentQuestions(randomized);
       setIsLoadingQuestions(false);
     }
-
-    // Optionally sync with API in background if needed, but don't block
-    fetch('/api/questions')
-      .then(res => res.json())
-      .then(data => {
-        if (data && data.length >= 16) {
-          // If we haven't started the game yet, we can update to server-side questions
-          if (gameState === 'START') {
-            setCurrentQuestions(data);
-          }
-        }
-      })
-      .catch(e => console.error('Background question fetch failed', e));
   };
 
   useEffect(() => {
@@ -124,18 +120,37 @@ export default function App() {
     fetchLeaderboard('all');
   }, []);
 
-  const gameRef = useRef<HTMLDivElement>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  useEffect(() => {
+    if (showLeaderboard) {
+      fetchLeaderboard(leaderboardType);
+    }
+  }, [showLeaderboard, leaderboardType]);
 
   const currentQuestion = currentQuestions[currentLevel] || QUESTIONS[0];
 
-  // --- Leaderboard Logic ---
+  // --- Supabase Leaderboard Logic ---
   const fetchLeaderboard = async (type: 'all' | 'week' | 'month' = leaderboardType) => {
     setIsLeaderboardLoading(true);
     try {
-      const res = await fetch(`/api/leaderboard?type=${type}`);
-      const data = await res.json();
-      setLeaderboardData(data);
+      let query = supabase
+        .from('leaderboard')
+        .select('id, username, score, created_at')
+        .order('score', { ascending: false })
+        .limit(10);
+
+      if (type === 'week') {
+        const weekAgo = new Date();
+        weekAgo.setDate(weekAgo.getDate() - 7);
+        query = query.gte('created_at', weekAgo.toISOString());
+      } else if (type === 'month') {
+        const monthAgo = new Date();
+        monthAgo.setMonth(monthAgo.getMonth() - 1);
+        query = query.gte('created_at', monthAgo.toISOString());
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+      setLeaderboardData(data || []);
     } catch (e) {
       console.error('Failed to fetch leaderboard', e);
     } finally {
@@ -143,57 +158,53 @@ export default function App() {
     }
   };
 
-  const deleteEntry = async (name: string) => {
-    try {
-      const res = await fetch(`/api/leaderboard/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      if (res.ok) {
-        showToast('تم حذف الاسم بنجاح', 'success');
-        fetchLeaderboard();
-      }
-    } catch (e) {
-      console.error('Failed to delete entry', e);
-    }
-  };
-
-  const handleNameClick = (name: string) => {
-    const newCount = (clickTracker[name] || 0) + 1;
-    if (newCount >= 5) {
-      deleteEntry(name);
-      setClickTracker({ ...clickTracker, [name]: 0 });
-    } else {
-      setClickTracker({ ...clickTracker, [name]: newCount });
-      // Reset after 2 seconds of inactivity
-      setTimeout(() => {
-        setClickTracker(prev => ({ ...prev, [name]: 0 }));
-      }, 2000);
-    }
-  };
-
   const submitScore = async (score: number) => {
     if (score <= 0 || !playerName.trim()) return false;
     try {
-      console.log(`Submitting score for ${playerName}: ${score}`);
-      const response = await fetch('/api/leaderboard', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: playerName, score }),
-      });
-      if (response.ok) {
-        console.log('Score saved successfully');
-        showToast('تم حفظ النتيجة بنجاح في لائحة الأوائل!', 'success');
-        // Refresh leaderboard data if modal is open
-        if (showLeaderboard) fetchLeaderboard();
-        return true;
-      } else {
-        const err = await response.json();
-        console.error('Server error saving score:', err);
-        showToast('فشل حفظ النتيجة. حاول مرة أخرى.', 'error');
-        return false;
-      }
+      const { error } = await supabase
+        .from('leaderboard')
+        .insert([{ 
+          username: playerName.trim(), 
+          score: score,
+          created_at: new Date().toISOString()
+        }]);
+      
+      if (error) throw error;
+      
+      showToast('تم حفظ النتيجة بنجاح!', 'success');
+      if (showLeaderboard) fetchLeaderboard();
+      return true;
     } catch (e) {
-      console.error('Network error saving score:', e);
-      showToast('خطأ في الاتصال. تأكد من الإنترنت.', 'error');
+      console.error('Error saving score:', e);
+      showToast('فشل حفظ النتيجة', 'error');
       return false;
+    }
+  };
+
+  const handleUsernameClick = async (id: number, username: string) => {
+    const newCount = (clickTracker[id] || 0) + 1;
+    if (newCount >= 5) {
+      try {
+        const { error } = await supabase
+          .from('leaderboard')
+          .delete()
+          .eq('id', id);
+        
+        if (error) throw error;
+        
+        showToast(`تم حذف بيانات ${username}`, 'success');
+        fetchLeaderboard();
+        setClickTracker(prev => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      } catch (e) {
+        console.error('Delete failed', e);
+        showToast('فشل الحذف', 'error');
+      }
+    } else {
+      setClickTracker(prev => ({ ...prev, [id]: newCount }));
     }
   };
 
@@ -210,7 +221,6 @@ export default function App() {
   const playResultSound = (url: string) => {
     const audio = new Audio(url);
     audio.play().catch(e => console.log('Audio play blocked', e));
-    // We don't assign this to audioRef.current so it won't be paused by playSound()
   };
 
   // --- Game Logic ---
@@ -270,7 +280,6 @@ export default function App() {
     if (isCorrect) {
       playResultSound(SOUNDS.CORRECT);
       if (currentLevel === 15) {
-        // Show win screen sooner, save in background
         setTimeout(() => {
           setGameState('WIN');
           confetti({ particleCount: 150, spread: 70, origin: { y: 0.6 } });
@@ -287,7 +296,7 @@ export default function App() {
       setTimeout(() => {
         setGameState('LOSE');
         submitScore(finalPoints);
-      }, 4000); // Increased timeout to let the 'Bad' sound play
+      }, 4000);
     }
   };
 
@@ -317,11 +326,7 @@ export default function App() {
   const useAiHint = () => {
     if (!lifelines.aiHint || gameState !== 'PLAYING') return;
     setIsAiLoading(true);
-    
-    // Use the hint from the question file
     const hint = currentQuestion.hint || "فكر جيداً في الخيارات المتاحة، الإجابة قد تكون أقرب مما تتصور!";
-    
-    // Simulate a small delay for better UX
     setTimeout(() => {
       setAiHintText(hint);
       setIsAiLoading(false);
@@ -355,25 +360,12 @@ export default function App() {
   const takeScreenshot = async (label: string) => {
     if (!gameRef.current) return;
     try {
-      const canvas = await html2canvas(gameRef.current, {
+      await html2canvas(gameRef.current, {
         logging: false,
         useCORS: true,
         allowTaint: true,
-        onclone: (clonedDoc) => {
-          // Remove elements that might cause issues or aren't needed in screenshot
-          const elements = clonedDoc.getElementsByTagName('*');
-          for (let i = 0; i < elements.length; i++) {
-            const el = elements[i] as HTMLElement;
-            if (el.style && el.style.color && (el.style.color.includes('oklch') || el.style.color.includes('oklab'))) {
-              el.style.color = '#d4af37'; // Fallback to gold
-            }
-            if (el.style && el.style.backgroundColor && (el.style.backgroundColor.includes('oklch') || el.style.backgroundColor.includes('oklab'))) {
-              el.style.backgroundColor = '#1a4d4d'; // Fallback to teal
-            }
-          }
-        }
       });
-      console.log(`Screenshot saved for ${playerName}: ${label}`);
+      console.log(`Screenshot taken: ${label}`);
     } catch (e) {
       console.error('Screenshot failed', e);
     }
@@ -388,21 +380,6 @@ export default function App() {
         useCORS: true,
         allowTaint: true,
         backgroundColor: '#ffffff',
-        logging: false,
-        onclone: (clonedDoc) => {
-          // Fix for oklab/oklch in html2canvas
-          const style = clonedDoc.createElement('style');
-          style.innerHTML = `
-            * { 
-              text-shadow: none !important; 
-              box-shadow: none !important;
-            }
-            .certificate-gradient {
-              background: linear-gradient(to bottom left, rgba(26, 77, 77, 1), rgba(26, 77, 77, 0.8), transparent) !important;
-            }
-          `;
-          clonedDoc.head.appendChild(style);
-        }
       });
       const dataUrl = canvas.toDataURL('image/png');
       const link = document.createElement('a');
@@ -413,7 +390,6 @@ export default function App() {
       document.body.removeChild(link);
     } catch (error) {
       console.error('Error generating certificate:', error);
-      alert('عذراً، حدث خطأ أثناء حفظ الشهادة. يرجى المحاولة مرة أخرى.');
     }
   };
 
@@ -446,42 +422,22 @@ export default function App() {
                 <button 
                   onClick={() => fetchLeaderboard()}
                   className="p-2 hover:bg-white/10 rounded-full text-ramadan-gold"
-                  title="تحديث"
                 >
                   <RefreshCw className="w-5 h-5" />
                 </button>
               </div>
               <h2 className="text-2xl md:text-3xl font-black text-ramadan-gold">لائحة الأوائل</h2>
 
-              {/* Tabs */}
               <div className="flex gap-2 p-1 bg-black/20 rounded-xl border border-ramadan-gold/20">
-                <button 
-                  onClick={() => {
-                    setLeaderboardType('all');
-                    fetchLeaderboard('all');
-                  }}
-                  className={`flex-1 py-2 rounded-lg font-bold transition-all text-sm ${leaderboardType === 'all' ? 'bg-ramadan-gold text-ramadan-teal' : 'text-ramadan-cream hover:bg-white/5'}`}
-                >
-                  الكل
-                </button>
-                <button 
-                  onClick={() => {
-                    setLeaderboardType('week');
-                    fetchLeaderboard('week');
-                  }}
-                  className={`flex-1 py-2 rounded-lg font-bold transition-all text-sm ${leaderboardType === 'week' ? 'bg-ramadan-gold text-ramadan-teal' : 'text-ramadan-cream hover:bg-white/5'}`}
-                >
-                  الأسبوع
-                </button>
-                <button 
-                  onClick={() => {
-                    setLeaderboardType('month');
-                    fetchLeaderboard('month');
-                  }}
-                  className={`flex-1 py-2 rounded-lg font-bold transition-all text-sm ${leaderboardType === 'month' ? 'bg-ramadan-gold text-ramadan-teal' : 'text-ramadan-cream hover:bg-white/5'}`}
-                >
-                  الشهر
-                </button>
+                {['all', 'week', 'month'].map((type) => (
+                  <button 
+                    key={type}
+                    onClick={() => setLeaderboardType(type as any)}
+                    className={`flex-1 py-2 rounded-lg font-bold transition-all text-sm ${leaderboardType === type ? 'bg-ramadan-gold text-ramadan-teal' : 'text-ramadan-cream hover:bg-white/5'}`}
+                  >
+                    {type === 'all' ? 'الكل' : type === 'week' ? 'الأسبوع' : 'الشهر'}
+                  </button>
+                ))}
               </div>
               
               <div className="space-y-2 overflow-y-auto pr-1 scrollbar-hide flex-1">
@@ -496,10 +452,10 @@ export default function App() {
                       <div className="flex items-center gap-3 md:gap-4">
                         <span className="text-ramadan-gold font-bold w-6">{idx + 1}</span>
                         <span 
-                          className="text-white font-bold cursor-pointer select-none active:scale-95 transition-transform"
-                          onClick={() => handleNameClick(entry.name)}
+                          className="text-white font-bold cursor-pointer select-none hover:text-ramadan-gold transition-colors"
+                          onClick={() => handleUsernameClick(entry.id, entry.username)}
                         >
-                          {entry.name}
+                          {entry.username}
                         </span>
                       </div>
                       <span className="text-ramadan-cream font-black">{entry.score} نقطة</span>
@@ -509,10 +465,6 @@ export default function App() {
                   <p className="text-ramadan-cream opacity-60 py-8">لا يوجد نتائج بعد</p>
                 )}
               </div>
-              
-              <p className="text-[10px] text-ramadan-gold/40 text-center">
-                * يتم تحديث اللائحة الأسبوعية كل يوم اثنين
-              </p>
             </div>
           </motion.div>
         </motion.div>
@@ -593,31 +545,11 @@ export default function App() {
             </button>
             
             <button 
-              onClick={() => {
-                fetchLeaderboard();
-                setShowLeaderboard(true);
-              }}
+              onClick={() => setShowLeaderboard(true)}
               className="w-full bg-white/10 text-white font-bold py-3 rounded-full hover:bg-white/20 transition-all flex items-center justify-center gap-2"
             >
               <Trophy className="w-5 h-5 text-ramadan-gold" />
               لائحة الأوائل
-            </button>
-
-            <button 
-              onClick={async () => {
-                try {
-                  const res = await fetch('/api/admin/sync-questions', { method: 'POST' });
-                  const data = await res.json();
-                  showToast(data.message);
-                  fetchQuestions(); // Refresh questions after sync
-                } catch (e) {
-                  showToast('فشل تحديث الأسئلة', 'error');
-                }
-              }}
-              className="w-full bg-black/20 text-ramadan-gold/60 text-xs py-2 rounded-full hover:bg-black/40 transition-all flex items-center justify-center gap-2"
-            >
-              <RefreshCw className="w-3 h-3" />
-              تحديث الأسئلة من المصدر
             </button>
           </div>
         </motion.div>
@@ -637,22 +569,18 @@ export default function App() {
         {showCertificate ? (
           <div className="w-full max-w-4xl">
             <div id="certificate" className="w-full bg-white p-6 sm:p-10 md:p-16 text-[#1a4d4d] rounded-sm border-b-[10px] md:border-b-[15px] border-[#d4af37] shadow-2xl relative flex flex-col justify-center min-h-[400px] md:aspect-[1.414/1]">
-              {/* Top Decorative Wave */}
-              <div className="absolute top-0 right-0 w-32 md:w-64 h-32 md:h-64 certificate-gradient -translate-y-1/2 translate-x-1/2 rotate-45" 
+              <div className="absolute top-0 right-0 w-32 md:w-64 h-32 md:h-64 -translate-y-1/2 translate-x-1/2 rotate-45" 
                    style={{ background: 'linear-gradient(to bottom left, rgba(26, 77, 77, 1), rgba(26, 77, 77, 0.8), transparent)' }} />
               
-              {/* Moon & Star (Top Left) */}
               <div className="absolute top-4 md:top-12 left-4 md:left-12 flex flex-col items-center">
                 <Moon className="w-8 md:w-20 h-8 md:h-20 text-[#d4af37] fill-[#d4af37]" />
                 <Star className="absolute top-1 md:top-4 right-0 w-3 md:w-8 h-3 md:h-8 text-[#d4af37] fill-[#d4af37]" />
               </div>
 
-              {/* Ramadan Kareem (Top Right) */}
               <div className="absolute top-4 md:top-12 right-4 md:right-12 text-[#d4af37] font-serif-arabic text-lg md:text-3xl italic">
                 رمضان كريم
               </div>
 
-              {/* Certificate Content */}
               <div className="text-center space-y-4 md:space-y-8 relative z-10 py-8">
                 <div className="space-y-1 md:space-y-4">
                   <h2 className="text-black font-serif-arabic text-2xl md:text-6xl font-black">شهادة شكر وتقدير</h2>
@@ -676,15 +604,11 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-
               </div>
             </div>
             <div className="mt-4 text-center">
-              <button 
-                onClick={() => submitScore(displayPoints)}
-                className="text-ramadan-gold text-sm underline hover:text-ramadan-cream"
-              >
-                هل لم تظهر نتيجتك في اللائحة؟ اضغط هنا لحفظها يدوياً
+              <button onClick={downloadCertificate} className="flex items-center justify-center gap-2 bg-ramadan-gold text-ramadan-teal px-6 py-2 rounded-full font-bold mx-auto">
+                <Download className="w-5 h-5" /> تحميل الشهادة
               </button>
             </div>
           </div>
@@ -700,14 +624,6 @@ export default function App() {
             </div>
             <h2 className="text-4xl font-black text-white">للأسف، انتهت اللعبة!</h2>
             <p className="text-ramadan-cream text-xl">حاول مرة أخرى لتحصل على شهادتك في المرة القادمة</p>
-            {displayPoints > 0 && (
-              <button 
-                onClick={() => submitScore(displayPoints)}
-                className="text-ramadan-gold text-sm underline hover:text-ramadan-cream"
-              >
-                هل لم تظهر نتيجتك؟ اضغط هنا لحفظها يدوياً
-              </button>
-            )}
           </motion.div>
         )}
 
@@ -720,10 +636,7 @@ export default function App() {
           </button>
           
           <button 
-            onClick={() => {
-              fetchLeaderboard();
-              setShowLeaderboard(true);
-            }}
+            onClick={() => setShowLeaderboard(true)}
             className="flex items-center justify-center gap-2 bg-white/10 text-white px-8 py-4 rounded-full font-black text-xl hover:bg-white/20 transition-all shadow-xl border border-ramadan-gold/30"
           >
             <Trophy className="w-6 h-6 text-ramadan-gold" /> لائحة الأوائل
@@ -737,7 +650,6 @@ export default function App() {
 
   return (
     <div ref={gameRef} className="min-h-screen flex flex-col bg-ramadan-teal overflow-x-hidden relative">
-      {/* Decorations */}
       <div className="absolute top-0 left-0 p-4 pointer-events-none opacity-20 md:opacity-100"><Mandala /></div>
       <div className="absolute top-10 left-40 pointer-events-none hidden md:block"><Lantern /></div>
       <div className="absolute top-20 left-60 pointer-events-none hidden md:block opacity-60 scale-75"><Lantern /></div>
@@ -746,11 +658,8 @@ export default function App() {
       </div>
 
       <div className="flex flex-col md:flex-row flex-1">
-        {/* Main Game Area */}
         <div className="flex-1 flex flex-col relative z-10">
-          {/* Header */}
           <div className="p-3 md:p-6 flex flex-col md:flex-row justify-between items-center gap-2 md:gap-4">
-            {/* Top Row for Mobile: Moon, Title, Sidebar Toggle */}
             <div className="w-full flex justify-between items-center md:hidden">
               <div className="relative">
                 <Moon className="w-8 h-8 text-ramadan-gold fill-ramadan-gold" />
@@ -765,7 +674,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Left: Moon & Star (Desktop) */}
             <div className="hidden md:flex items-center gap-4">
               <div className="relative">
                 <Moon className="w-16 h-16 text-ramadan-gold fill-ramadan-gold" />
@@ -773,7 +681,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Center: Title & Timer */}
             <div className="flex flex-col items-center">
               <h1 className="arabic-title text-center hidden md:block">مسابقة رمضان</h1>
               <div className="mt-1 md:mt-2 relative w-12 h-12 md:w-16 md:h-16 flex items-center justify-center">
@@ -793,7 +700,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right: Player & Lifelines */}
             <div className="flex flex-col items-center md:items-end gap-2 md:gap-4 w-full md:w-auto">
               <div className="flex items-center gap-3 md:gap-4">
                 <div className="flex flex-col items-end">
@@ -805,23 +711,22 @@ export default function App() {
                 </div>
               </div>
               <div className="flex gap-1.5 md:gap-2">
-                <button onClick={useFiftyFifty} disabled={!lifelines.fiftyFifty || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.fiftyFifty && 'opacity-30'}`} title="50:50">
+                <button onClick={useFiftyFifty} disabled={!lifelines.fiftyFifty || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.fiftyFifty && 'opacity-30'}`}>
                   <span className="text-[10px] md:text-xs font-bold">50/50</span>
                 </button>
-                <button onClick={useAiHint} disabled={!lifelines.aiHint || gameState !== 'PLAYING' || isAiLoading} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.aiHint && 'opacity-30'}`} title="AI Hint">
+                <button onClick={useAiHint} disabled={!lifelines.aiHint || gameState !== 'PLAYING' || isAiLoading} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.aiHint && 'opacity-30'}`}>
                   {isAiLoading ? <RefreshCw className="w-4 h-4 md:w-5 md:h-5 animate-spin" /> : <span className="text-[10px] md:text-xs font-bold">AI</span>}
                 </button>
-                <button onClick={useCallHelp} disabled={!lifelines.call || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.call && 'opacity-30'}`} title="Call">
+                <button onClick={useCallHelp} disabled={!lifelines.call || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.call && 'opacity-30'}`}>
                   <Phone className="w-4 h-4 md:w-5 md:h-5" />
                 </button>
-                <button onClick={useSwitchQuestion} disabled={!lifelines.switch || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.switch && 'opacity-30'}`} title="Switch">
+                <button onClick={useSwitchQuestion} disabled={!lifelines.switch || gameState !== 'PLAYING'} className={`lifeline-circle w-10 h-10 md:w-12 md:h-12 ${!lifelines.switch && 'opacity-30'}`}>
                   <RefreshCw className="w-4 h-4 md:w-5 md:h-5" />
                 </button>
               </div>
             </div>
           </div>
 
-          {/* Question Area */}
           <div className="flex-1 flex flex-col items-center justify-start md:justify-center px-4 md:px-6 py-4 md:pb-12 space-y-4 md:space-y-8 max-w-5xl mx-auto w-full overflow-y-auto scrollbar-hide">
             <AnimatePresence mode="wait">
               <motion.div 
@@ -849,7 +754,6 @@ export default function App() {
               </motion.div>
             </AnimatePresence>
 
-            {/* Answers Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 md:gap-x-12 md:gap-y-6 w-full max-w-4xl pb-4">
               {currentQuestion.options.map((option, idx) => (
                 <button
@@ -867,7 +771,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Right Sidebar - Progress (Drawer on Mobile) */}
         <div className={`
           fixed md:relative top-0 right-0 h-full w-72 bg-ramadan-teal md:bg-black/30 border-r border-ramadan-gold/20 flex flex-col z-[60] md:z-20
           transition-transform duration-300 ease-in-out
@@ -880,7 +783,6 @@ export default function App() {
             <div className="inline-block border-2 border-ramadan-gold px-8 py-2 rounded-full bg-ramadan-teal/40">
               <span className="text-2xl font-bold text-ramadan-gold">المستوى {currentLevel + 1}</span>
             </div>
-            <div className="w-6 md:hidden" /> {/* Spacer */}
           </div>
           
           <div className="flex-1 overflow-y-auto scrollbar-hide py-4">
@@ -904,7 +806,6 @@ export default function App() {
         </div>
       </div>
 
-      {/* Overlay for Mobile Sidebar */}
       {showSidebar && (
         <div 
           className="fixed inset-0 bg-black/60 z-[55] md:hidden"
@@ -912,35 +813,32 @@ export default function App() {
         />
       )}
 
-        {/* Floating Action Buttons */}
-        <div className="fixed bottom-4 left-4 flex flex-col gap-2 z-30">
-          <button 
-            onClick={() => takeScreenshot('Manual')}
-            className="p-3 bg-black/40 hover:bg-ramadan-gold/20 rounded-full border border-ramadan-gold/20 transition-all text-ramadan-gold"
-            title="Take Screenshot"
-          >
-            <Camera className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Toast Notification */}
-        <AnimatePresence>
-          {toast && (
-            <motion.div 
-              initial={{ opacity: 0, y: 50 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 50 }}
-              className={`fixed bottom-24 left-1/2 -translate-x-1/2 px-6 py-3 rounded-full shadow-2xl z-[200] flex items-center gap-3 border-2 ${
-                toast.type === 'success' ? 'bg-ramadan-green border-white text-white' : 'bg-ramadan-red border-white text-white'
-              }`}
-            >
-              <Star className={`w-5 h-5 ${toast.type === 'success' ? 'fill-white' : ''}`} />
-              <span className="font-bold">{toast.message}</span>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {renderLeaderboardModal()}
+      <div className="fixed bottom-4 left-4 flex flex-col gap-2 z-30">
+        <button 
+          onClick={() => takeScreenshot('Manual')}
+          className="p-3 bg-black/40 hover:bg-ramadan-gold/20 rounded-full border border-ramadan-gold/20 transition-all text-ramadan-gold"
+        >
+          <Camera className="w-5 h-5" />
+        </button>
       </div>
-    );
-  }
+
+      <AnimatePresence>
+        {toast && (
+          <motion.div 
+            initial={{ opacity: 0, y: 50 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 50 }}
+            className={`fixed bottom-24 left-1/2 -translate-x-1/2 px-6 py-3 rounded-full shadow-2xl z-[200] flex items-center gap-3 border-2 ${
+              toast.type === 'success' ? 'bg-ramadan-green border-white text-white' : 'bg-ramadan-red border-white text-white'
+            }`}
+          >
+            <Star className={`w-5 h-5 ${toast.type === 'success' ? 'fill-white' : ''}`} />
+            <span className="font-bold">{toast.message}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {renderLeaderboardModal()}
+    </div>
+  );
+}
